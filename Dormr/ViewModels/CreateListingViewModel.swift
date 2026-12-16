@@ -53,7 +53,7 @@ final class CreateListingViewModel: ObservableObject {
             var imageURLs: [String] = []
             for (i, img) in selectedImages.enumerated() {
                 let url = try await StorageService.shared.uploadListingImage(
-                    img, listingId: listingId, index: i)
+                    img, sellerId: uid, listingId: listingId, index: i)
                 imageURLs.append(url.absoluteString)
             }
 
@@ -78,8 +78,7 @@ final class CreateListingViewModel: ObservableObject {
                 claimedBy: nil,
                 claimedAt: nil,
                 happeningDate: listingType == .experience ? .init(date: happeningDate) : nil,
-                happeningLocation: listingType == .experience ? happeningLocation : nil,
-                qrToken: UUID().uuidString
+                happeningLocation: listingType == .experience ? happeningLocation : nil
             )
             let data = try Firestore.Encoder().encode(listing)
             try await ref.setData(data)

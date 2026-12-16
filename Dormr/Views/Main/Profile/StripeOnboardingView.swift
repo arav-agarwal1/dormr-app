@@ -74,18 +74,12 @@ struct StripeOnboardingView: View {
     }
 
     private func startOnboarding() async {
-        guard let profile = authVM.profile, let uid = profile.id else { return }
         isLoading = true
         defer { isLoading = false }
         do {
-            // Create Connect account if needed, then persist the accountId
-            if profile.stripeConnectAccountId == nil {
-                let accountId = try await StripeService.shared.createConnectAccount(email: profile.email)
-                var updated = profile
-                updated.stripeConnectAccountId = accountId
-                try await FirestoreService.shared.updateProfile(updated)
-                authVM.profile = updated
-            }
+            // Idempotent: creates the Connect account on first use. The server
+            // stores the account id privately, so the app never writes it.
+            _ = try await StripeService.shared.createConnectAccount()
             let url = try await StripeService.shared.getOnboardingLink()
             onboardingURL = url
             showSafari = true

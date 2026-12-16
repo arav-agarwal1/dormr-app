@@ -24,8 +24,6 @@ struct Listing: Identifiable, Codable, Hashable {
     // Happenings / experiences
     var happeningDate: Timestamp?
     var happeningLocation: String?
-    // Shared QR token (used for handoff verification)
-    var qrToken: String
 
     var formattedPrice: String {
         guard let p = price else { return "Free" }

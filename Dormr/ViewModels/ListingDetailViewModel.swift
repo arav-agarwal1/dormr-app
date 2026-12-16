@@ -12,6 +12,8 @@ final class ListingDetailViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var successMessage: String?
     @Published var paymentIntentResult: StripeService.PaymentIntentResult?
+    /// QR payload the seller shows at pickup (fetched from the server, seller only).
+    @Published var pickupQRPayload: String?
 
     private var transactionListener: ListenerRegistration?
 
@@ -24,7 +26,8 @@ final class ListingDetailViewModel: ObservableObject {
         defer { isLoading = false }
         do {
             async let sellerLoad = FirestoreService.shared.fetchProfile(uid: listing.sellerId)
-            async let txLoad = FirestoreService.shared.fetchActiveTransactionForListing(listing.id ?? "")
+            async let txLoad = FirestoreService.shared.fetchActiveTransactionForListing(
+                listing.id ?? "", uid: currentUID)
             seller = try await sellerLoad
             if let tx = try await txLoad, let txId = tx.id {
                 transaction = tx
@@ -63,11 +66,29 @@ final class ListingDetailViewModel: ObservableObject {
         }
     }
 
-    func captureViaQR(qrToken: String) async {
+    /// Seller: fetch the pickup code from the server and build the QR payload.
+    func loadPickupQR() async {
+        guard let txId = transaction?.id else { return }
+        do {
+            let code = try await StripeService.shared.getPickupCode(transactionId: txId)
+            pickupQRPayload = StripeService.pickupQRPayload(transactionId: txId, pickupCode: code)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Buyer: called with the scanned contents of the seller's QR code.
+    func captureViaQR(scannedPayload: String) async {
+        guard let parsed = StripeService.parsePickupQR(scannedPayload),
+              parsed.transactionId == transaction?.id else {
+            errorMessage = "That isn't the pickup code for this purchase."
+            return
+        }
         isLoading = true
         defer { isLoading = false }
         do {
-            try await StripeService.shared.capturePayment(qrToken: qrToken)
+            try await StripeService.shared.capturePayment(
+                transactionId: parsed.transactionId, pickupCode: parsed.pickupCode)
             successMessage = "Payment released! Transaction complete."
         } catch {
             errorMessage = error.localizedDescription

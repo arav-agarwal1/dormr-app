@@ -24,6 +24,7 @@ enum Constants {
     // MARK: - Firestore collections
     enum Collections {
         static let profiles        = "profiles"
+        static let profilePrivate  = "private"   // profiles/{uid}/private/account
         static let listings        = "listings"
         static let offers          = "offers"
         static let transactions    = "transactions"
@@ -43,6 +44,8 @@ enum Constants {
     // MARK: - Cloud Function names
     enum Functions {
         static let createPaymentIntent      = "createPaymentIntent"
+        static let markPaymentEscrowed      = "markPaymentEscrowed"
+        static let getPickupCode            = "getPickupCode"
         static let capturePayment           = "capturePayment"
         static let cancelTransaction        = "cancelTransaction"
         static let deleteUserAccount        = "deleteUserAccount"

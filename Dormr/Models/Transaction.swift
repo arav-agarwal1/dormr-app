@@ -9,7 +9,6 @@ struct Transaction: Identifiable, Codable {
     var amount: Double
     var stripePaymentIntentId: String
     var status: TransactionStatus
-    var qrToken: String
     var createdAt: Timestamp
     var capturedAt: Timestamp?
     var expiresAt: Timestamp
@@ -17,6 +16,7 @@ struct Transaction: Identifiable, Codable {
     enum TransactionStatus: String, Codable {
         case pendingPayment = "pending_payment"
         case escrow         = "escrow"
+        case capturing      = "capturing"   // server is capturing the payment
         case captured       = "captured"
         case cancelled      = "cancelled"
         case expired        = "expired"

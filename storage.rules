@@ -3,27 +3,53 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
 
+    // Keep in sync with firestore.rules isCampusEmail(), CampusConfig and the
+    // ALLOWED_EMAIL_DOMAINS functions parameter.
+    function isVerifiedUser() {
+      return request.auth != null
+          && request.auth.token.email_verified == true
+          && request.auth.token.email is string
+          && request.auth.token.email.lower().matches('^[^@]+@([a-z0-9-]+\\.)*example\\.edu$');
+    }
+
+    function isOwner(uid) {
+      return request.auth.uid == uid;
+    }
+
+    function isImageUnder(maxBytes) {
+      return request.resource.size < maxBytes
+          && request.resource.contentType.matches('image/.*');
+    }
+
     // ── Listing images ─────────────────────────────────────────────────────
-    // Path: listings/{listingId}/{imageIndex}.jpg
+    // Path: listings/{sellerUid}/{listingId}/{index}.jpg
+    // The seller's uid is part of the path, so only the seller can upload,
+    // replace or delete a listing's images (images are uploaded before the
+    // listing document exists, so a Firestore lookup would not work here).
+    match /listings/{sellerUid}/{listingId}/{fileName} {
+      allow read:   if isVerifiedUser();
+      allow create, update: if isVerifiedUser()
+                    && isOwner(sellerUid)
+                    && fileName.matches('^[0-9]{1,2}\\.jpg$')
+                    && isImageUnder(10 * 1024 * 1024);  // 10 MB
+      allow delete: if isVerifiedUser() && isOwner(sellerUid);
+    }
+
+    // Legacy layout (listings/{listingId}/{fileName}) from older app versions:
+    // readable so existing listings keep their photos, but no longer writable.
     match /listings/{listingId}/{fileName} {
-      allow read:  if request.auth != null;
-      allow write: if request.auth != null
-                   && request.auth.token.email_verified == true
-                   && request.resource.size  < 10 * 1024 * 1024  // 10 MB
-                   && request.resource.contentType.matches('image/.*');
-      allow delete: if request.auth != null;
+      allow read:  if isVerifiedUser();
+      allow write: if false;
     }
 
     // ── Profile photos ─────────────────────────────────────────────────────
     // Path: users/{uid}/profile.jpg
     match /users/{uid}/{fileName} {
-      allow read:   if request.auth != null;
-      allow write:  if request.auth != null
-                    && request.auth.uid == uid
-                    && request.auth.token.email_verified == true
-                    && request.resource.size  < 5 * 1024 * 1024   // 5 MB
-                    && request.resource.contentType.matches('image/.*');
-      allow delete: if request.auth != null && request.auth.uid == uid;
+      allow read:   if isVerifiedUser();
+      allow create, update: if isVerifiedUser()
+                    && isOwner(uid)
+                    && isImageUnder(5 * 1024 * 1024);   // 5 MB
+      allow delete: if isVerifiedUser() && isOwner(uid);
     }
   }
 }

@@ -125,15 +125,14 @@ struct ListingDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await vm.load(currentUID: authVM.currentUID ?? "") }
         .sheet(isPresented: $showQRScanner) {
-            QRScannerView { token in
+            QRScannerView { payload in
                 showQRScanner = false
-                Task { await vm.captureViaQR(qrToken: token) }
+                Task { await vm.captureViaQR(scannedPayload: payload) }
             }
         }
-        .sheet(isPresented: $showSellerQR) {
-            if let tx = vm.transaction {
-                SellerQRView(qrToken: tx.qrToken)
-            }
+        .sheet(isPresented: $showSellerQR, onDismiss: { vm.pickupQRPayload = nil }) {
+            SellerQRView(payload: vm.pickupQRPayload)
+                .task { await vm.loadPickupQR() }
         }
         .navigationDestination(item: $navigateToConversation) { conv in
             ChatView(conversation: conv)

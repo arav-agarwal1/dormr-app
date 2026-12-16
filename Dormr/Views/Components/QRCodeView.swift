@@ -1,9 +1,10 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 
-/// Displays a QR code generated from the transaction's qrToken.
+/// Seller-side pickup QR. The payload (transaction id + pickup code) comes
+/// from the seller-only getPickupCode Cloud Function; nil while loading.
 struct SellerQRView: View {
-    let qrToken: String
+    let payload: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -16,7 +17,7 @@ struct SellerQRView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 32)
 
-                if let image = generateQR(from: qrToken) {
+                if let payload, let image = generateQR(from: payload) {
                     Image(uiImage: image)
                         .interpolation(.none)
                         .resizable()
@@ -33,7 +34,7 @@ struct SellerQRView: View {
                         .overlay(ProgressView())
                 }
 
-                Text("Keep this screen on until the buyer scans.")
+                Text("Hand over the item once the app shows the payment was released.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .navigationBarTitleDisplayMode(.inline)

@@ -22,7 +22,30 @@ final class FirestoreService {
         guard doc.exists else { return nil }
         var profile = try doc.data(as: UserProfile.self)
         if profile.id == nil { profile.id = doc.documentID }
+        fillPrivateFields(&profile, uid: doc.documentID)
+        removeLegacyPrivateFields(doc)
         return profile
+    }
+
+    /// email is not stored on the public profile; for the signed-in user's
+    /// own profile, take it from Firebase Auth.
+    private func fillPrivateFields(_ profile: inout UserProfile, uid: String) {
+        if let user = Auth.auth().currentUser, user.uid == uid {
+            profile.email = user.email ?? ""
+        }
+    }
+
+    /// Older app versions stored email and fcmToken on the public profile
+    /// document, where every user could read them. Remove them from the
+    /// owner's document (rules allow the owner to delete, but not set, them).
+    private func removeLegacyPrivateFields(_ doc: DocumentSnapshot) {
+        guard Auth.auth().currentUser?.uid == doc.documentID,
+              let data = doc.data() else { return }
+        let legacy = ["email", "fcmToken"].filter { data[$0] != nil }
+        guard !legacy.isEmpty else { return }
+        var update: [String: Any] = [:]
+        legacy.forEach { update[$0] = FieldValue.delete() }
+        doc.reference.updateData(update)
     }
 
     func updateProfile(_ profile: UserProfile) async throws {
@@ -33,22 +56,23 @@ final class FirestoreService {
         try await db.collection(Constants.Collections.profiles).document(uid).setData(from: profile, merge: true)
     }
 
+    /// The FCM token is private: it is stored in profiles/{uid}/private/account,
+    /// readable only by the owner and the server.
     func updateFCMToken(_ token: String, uid: String) async throws {
         try await db.collection(Constants.Collections.profiles).document(uid)
-            .updateData(["fcmToken": token])
-    }
-
-    func updateStripeOnboardingComplete(_ uid: String) async throws {
-        try await db.collection(Constants.Collections.profiles).document(uid)
-            .updateData(["stripeOnboardingComplete": true])
+            .collection(Constants.Collections.profilePrivate).document("account")
+            .setData(["fcmToken": token], merge: true)
     }
 
     func profileListener(uid: String, onChange: @escaping (UserProfile?) -> Void) -> ListenerRegistration {
         db.collection(Constants.Collections.profiles).document(uid)
             .addSnapshotListener { snapshot, _ in
                 guard let snapshot else { onChange(nil); return }
-                var profile = try? snapshot.data(as: UserProfile.self)
-                if profile?.id == nil { profile?.id = snapshot.documentID }
+                guard var profile = try? snapshot.data(as: UserProfile.self) else {
+                    onChange(nil); return
+                }
+                if profile.id == nil { profile.id = snapshot.documentID }
+                self.fillPrivateFields(&profile, uid: snapshot.documentID)
                 onChange(profile)
             }
     }
@@ -130,7 +154,8 @@ final class FirestoreService {
             transaction.updateData([
                 "status": "claimed",
                 "claimedBy": buyerId,
-                "claimedAt": Timestamp(date: Date()),
+                // Must be the server time: firestore.rules checks claimedAt == request.time.
+                "claimedAt": FieldValue.serverTimestamp(),
             ], forDocument: ref)
             return nil
         }
@@ -186,13 +211,24 @@ final class FirestoreService {
         return try doc.data(as: Transaction.self)
     }
 
-    func fetchActiveTransactionForListing(_ listingId: String) async throws -> Transaction? {
-        let snap = try await db.collection(Constants.Collections.transactions)
+    /// The caller's open transaction on a listing, as buyer or seller.
+    /// Queries are scoped to the caller's uid because rules only let buyers
+    /// and sellers read their own transactions.
+    func fetchActiveTransactionForListing(_ listingId: String, uid: String) async throws -> Transaction? {
+        guard !listingId.isEmpty, !uid.isEmpty else { return nil }
+        let col = db.collection(Constants.Collections.transactions)
+        let asBuyer = try await col
             .whereField("listingId", isEqualTo: listingId)
-            .limit(to: 5)
+            .whereField("buyerId", isEqualTo: uid)
             .getDocuments()
-        let all = snap.documents.compactMap { try? $0.data(as: Transaction.self) }
-        return all.first { $0.status == .escrow || $0.status == .pendingPayment }
+        let asSeller = try await col
+            .whereField("listingId", isEqualTo: listingId)
+            .whereField("sellerId", isEqualTo: uid)
+            .getDocuments()
+        let open: Set<Transaction.TransactionStatus> = [.pendingPayment, .escrow, .capturing]
+        return (asBuyer.documents + asSeller.documents)
+            .compactMap { try? $0.data(as: Transaction.self) }
+            .first { open.contains($0.status) }
     }
 
     func fetchMyTransactions(uid: String) async throws -> [Transaction] {
@@ -413,17 +449,14 @@ final class FirestoreService {
 
     // MARK: - Reviews
 
+    /// Reviews use the id "{transactionId}_{reviewerId}" (required by
+    /// firestore.rules) so each party can review a completed sale once.
+    /// The reviewee's rating and reviewCount are recomputed server-side by
+    /// the onReviewCreated Cloud Function.
     func createReview(_ review: Review) async throws {
-        let ref = db.collection(Constants.Collections.reviews).document()
-        try ref.setData(from: review)
-
-        let reviewsSnap = try await db.collection(Constants.Collections.reviews)
-            .whereField("revieweeId", isEqualTo: review.revieweeId)
-            .getDocuments()
-        let ratings = reviewsSnap.documents.compactMap { ($0.data()["rating"] as? Int) }
-        let avg = ratings.isEmpty ? 0.0 : Double(ratings.reduce(0, +)) / Double(ratings.count)
-        try await db.collection(Constants.Collections.profiles).document(review.revieweeId)
-            .updateData(["rating": avg, "reviewCount": ratings.count])
+        let ref = db.collection(Constants.Collections.reviews)
+            .document("\(review.transactionId)_\(review.reviewerId)")
+        try await ref.setData(from: review)
     }
 
     func fetchReviews(for uid: String) async throws -> [Review] {

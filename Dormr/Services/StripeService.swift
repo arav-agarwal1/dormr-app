@@ -12,9 +12,12 @@ final class StripeService: ObservableObject {
 
     // MARK: - Connect
 
-    func createConnectAccount(email: String) async throws -> String {
+    /// Idempotent: returns the existing account id if the user already has one.
+    /// The server uses the verified email from the ID token and stores the
+    /// account id privately; the client never writes it.
+    func createConnectAccount() async throws -> String {
         let result = try await functions.httpsCallable(Constants.Functions.createConnectAccount)
-            .call(["email": email])
+            .call()
         guard let data = result.data as? [String: Any],
               let accountId = data["accountId"] as? String else {
             throw StripeError.invalidResponse
@@ -48,7 +51,6 @@ final class StripeService: ObservableObject {
     struct PaymentIntentResult: Equatable {
         let clientSecret: String
         let transactionId: String
-        let qrToken: String
     }
 
     func createPaymentIntent(listingId: String, offerId: String? = nil) async throws -> PaymentIntentResult {
@@ -59,27 +61,56 @@ final class StripeService: ObservableObject {
             .call(params)
         guard let data          = result.data as? [String: Any],
               let clientSecret  = data["clientSecret"]  as? String,
-              let transactionId = data["transactionId"] as? String,
-              let qrToken       = data["qrToken"]       as? String else {
+              let transactionId = data["transactionId"] as? String else {
             throw StripeError.invalidResponse
         }
-        return PaymentIntentResult(
-            clientSecret: clientSecret,
-            transactionId: transactionId,
-            qrToken: qrToken
-        )
+        return PaymentIntentResult(clientSecret: clientSecret, transactionId: transactionId)
     }
 
+    /// The server checks with Stripe that the card is authorised before
+    /// moving the transaction to escrow.
     func markPaymentEscrowed(transactionId: String) async throws {
-        _ = try await functions.httpsCallable("markPaymentEscrowed")
+        _ = try await functions.httpsCallable(Constants.Functions.markPaymentEscrowed)
             .call(["transactionId": transactionId])
     }
 
-    // MARK: - Capture (after QR scan)
+    // MARK: - Pickup handshake
+    //
+    // The seller fetches the pickup code (seller-only Cloud Function) and shows
+    // it as a QR code. The buyer scans it at the meetup; capturePayment then
+    // verifies the code server-side and releases the payment. The code is
+    // never stored anywhere the buyer can read before the meetup.
 
-    func capturePayment(qrToken: String) async throws {
+    /// QR payload format: "dormr-pickup:<transactionId>:<pickupCode>".
+    static let pickupQRPrefix = "dormr-pickup"
+
+    static func pickupQRPayload(transactionId: String, pickupCode: String) -> String {
+        "\(pickupQRPrefix):\(transactionId):\(pickupCode)"
+    }
+
+    static func parsePickupQR(_ payload: String) -> (transactionId: String, pickupCode: String)? {
+        let parts = payload.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == pickupQRPrefix,
+              !parts[1].isEmpty, !parts[2].isEmpty else { return nil }
+        return (String(parts[1]), String(parts[2]))
+    }
+
+    /// Seller only.
+    func getPickupCode(transactionId: String) async throws -> String {
+        let result = try await functions.httpsCallable(Constants.Functions.getPickupCode)
+            .call(["transactionId": transactionId])
+        guard let data = result.data as? [String: Any],
+              let code = data["pickupCode"] as? String else {
+            throw StripeError.invalidResponse
+        }
+        return code
+    }
+
+    // MARK: - Capture (buyer, after scanning the seller's QR)
+
+    func capturePayment(transactionId: String, pickupCode: String) async throws {
         _ = try await functions.httpsCallable(Constants.Functions.capturePayment)
-            .call(["qrToken": qrToken])
+            .call(["transactionId": transactionId, "pickupCode": pickupCode])
     }
 
     // MARK: - Cancel

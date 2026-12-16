@@ -1,58 +1,189 @@
 rules_version = '2';
 
+// Dormr Firestore security rules.
+//
+// Model: every read and write needs a signed-in user with a verified email on
+// an allowed campus domain. Clients may only change the fields the app needs
+// for each action (checked with diff().affectedKeys()). Money, ratings and
+// payout state are server-owned and written only by Cloud Functions.
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
     // ── Helpers ──────────────────────────────────────────────────────────────
-    function isSignedIn()            { return request.auth != null; }
-    function isOwner(uid)            { return request.auth.uid == uid; }
-    function isEmailVerified()       { return request.auth.token.email_verified == true; }
-    function isParticipant(conv)     { return request.auth.uid in conv.data.participants; }
+    function isSignedIn()      { return request.auth != null; }
+    function isOwner(uid)      { return request.auth.uid == uid; }
+    function isEmailVerified() { return request.auth.token.email_verified == true; }
+
+    // Keep in sync with CampusConfig.allowedEmailDomains, the
+    // ALLOWED_EMAIL_DOMAINS functions parameter and storage.rules.
+    // Accepts the domain itself and any subdomain of it.
+    function isCampusEmail() {
+      return request.auth.token.email is string
+          && request.auth.token.email.lower().matches('^[^@]+@([a-z0-9-]+\\.)*example\\.edu$');
+    }
+
+    // Signed in, verified, and on a campus domain.
+    function isVerifiedUser() {
+      return isSignedIn() && isEmailVerified() && isCampusEmail();
+    }
+
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function listingData(listingId) {
+      return get(/databases/$(database)/documents/listings/$(listingId)).data;
+    }
 
     // ── Profiles ─────────────────────────────────────────────────────────────
+    // The public profile holds only what other users need to see. rating,
+    // reviewCount and stripeOnboardingComplete are written by Cloud Functions.
+    function profileClientFields() {
+      return ['displayName', 'profilePhotoURL', 'pickupLocationType',
+              'pickupLocationValue', 'onboardingComplete', 'createdAt'];
+    }
+
+    // Private fields that older app versions stored on the public profile.
+    // The owner may remove them (never set or change them).
+    function legacyPrivateFields() {
+      return ['email', 'fcmToken'];
+    }
+
+    function validProfile(d) {
+      return (!('displayName' in d) || (d.displayName is string && d.displayName.size() <= 60))
+          && (!('profilePhotoURL' in d) || (d.profilePhotoURL is string && d.profilePhotoURL.size() <= 2048))
+          && (!('pickupLocationType' in d) || d.pickupLocationType in ['dorm', 'apartment', 'commuter'])
+          && (!('pickupLocationValue' in d) || (d.pickupLocationValue is string && d.pickupLocationValue.size() <= 200))
+          && (!('onboardingComplete' in d) || d.onboardingComplete is bool);
+    }
+
     match /profiles/{uid} {
-      allow read:   if isSignedIn();
-      allow create: if isSignedIn() && isOwner(uid) && isEmailVerified();
-      allow update: if isSignedIn() && isOwner(uid) && isEmailVerified();
-      allow delete: if false; // deleted via Admin SDK in Cloud Function
+      allow read:   if isVerifiedUser();
+      allow create: if isVerifiedUser() && isOwner(uid)
+                    && request.resource.data.keys().hasOnly(profileClientFields())
+                    && validProfile(request.resource.data);
+      allow update: if isVerifiedUser() && isOwner(uid)
+                    && changedKeys().hasOnly(profileClientFields().concat(legacyPrivateFields()))
+                    && (!('email' in changedKeys()) || !('email' in request.resource.data))
+                    && (!('fcmToken' in changedKeys()) || !('fcmToken' in request.resource.data))
+                    && validProfile(request.resource.data);
+      allow delete: if false; // deleted via Admin SDK in deleteUserAccount
+
+      // Owner-only data: FCM token (client-written) and the Stripe Connect
+      // account id (server-written only).
+      match /private/{docId} {
+        allow read:   if isVerifiedUser() && isOwner(uid);
+        allow create: if isVerifiedUser() && isOwner(uid) && docId == 'account'
+                      && request.resource.data.keys().hasOnly(['fcmToken'])
+                      && request.resource.data.fcmToken is string
+                      && request.resource.data.fcmToken.size() <= 4096;
+        allow update: if isVerifiedUser() && isOwner(uid) && docId == 'account'
+                      && changedKeys().hasOnly(['fcmToken'])
+                      && request.resource.data.fcmToken is string
+                      && request.resource.data.fcmToken.size() <= 4096;
+        allow delete: if false;
+      }
     }
 
     // ── Listings ─────────────────────────────────────────────────────────────
+    function listingClientFields() {
+      return ['sellerId', 'sellerName', 'sellerPhotoURL', 'listingType', 'title',
+              'description', 'price', 'floorPrice', 'category', 'imageURLs',
+              'pickupLocation', 'status', 'createdAt', 'happeningDate',
+              'happeningLocation'];
+    }
+
+    // Fields the seller may edit after posting. sellerId, listingType,
+    // createdAt and the claim fields are immutable for the seller.
+    function listingEditableFields() {
+      return ['sellerName', 'sellerPhotoURL', 'title', 'description', 'price',
+              'floorPrice', 'category', 'imageURLs', 'pickupLocation', 'status',
+              'happeningDate', 'happeningLocation'];
+    }
+
+    function validListing(d) {
+      return d.title is string && d.title.size() > 0 && d.title.size() <= 120
+          && d.description is string && d.description.size() <= 5000
+          && d.imageURLs is list && d.imageURLs.size() >= 1 && d.imageURLs.size() <= 10
+          && d.imageURLs[0] is string
+          && (!('price' in d) || d.price == null
+              || (d.price is number && d.price > 0 && d.price <= 10000))
+          && (d.listingType != 'marketplace' || (d.price is number && d.price > 0));
+    }
+
     match /listings/{listingId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn() && isEmailVerified()
+      allow read: if isVerifiedUser();
+
+      allow create: if isVerifiedUser()
                     && request.resource.data.sellerId == request.auth.uid
-                    && request.resource.data.imageURLs.size() >= 1;
-      allow update: if isSignedIn() && isEmailVerified()
+                    && request.resource.data.keys().hasOnly(listingClientFields())
+                    && request.resource.data.listingType in ['marketplace', 'free', 'experience']
+                    && request.resource.data.status == 'active'
+                    && validListing(request.resource.data);
+
+      allow update: if isVerifiedUser()
                     && (
-                      // seller can edit their own active listing
-                      (resource.data.sellerId == request.auth.uid)
+                      // Seller edits their own listing. sellerId cannot change,
+                      // and a listing with a payment in progress is frozen
+                      // (reserved/sold are set only by Cloud Functions).
+                      (resource.data.sellerId == request.auth.uid
+                       && request.resource.data.sellerId == resource.data.sellerId
+                       && !(resource.data.status in ['reserved', 'sold'])
+                       && changedKeys().hasOnly(listingEditableFields())
+                       && (!('status' in changedKeys())
+                           || request.resource.data.status in ['active', 'archived', 'deleted'])
+                       && validListing(request.resource.data))
                       ||
-                      // buyer can claim a free item (set claimedBy, claimedAt, status)
+                      // Another user claims an active free item: only the
+                      // claim fields change, claimedBy is the caller and
+                      // claimedAt is the server time.
                       (resource.data.listingType == 'free'
                        && resource.data.status == 'active'
-                       && request.resource.data.claimedBy == request.auth.uid)
-                      ||
-                      // buyer can subscribe to happenings notify (no doc field change here)
-                      resource.data.listingType == 'experience'
+                       && resource.data.sellerId != request.auth.uid
+                       && changedKeys().hasOnly(['status', 'claimedBy', 'claimedAt'])
+                       && request.resource.data.status == 'claimed'
+                       && request.resource.data.claimedBy == request.auth.uid
+                       && request.resource.data.claimedAt == request.time)
                     );
-      allow delete: if isSignedIn() && resource.data.sellerId == request.auth.uid;
+      // Happenings have no attendee fields on the listing; reminder
+      // subscriptions live in happenings_notify.
+
+      allow delete: if isVerifiedUser()
+                    && resource.data.sellerId == request.auth.uid
+                    && !(resource.data.status in ['reserved', 'sold']);
     }
 
     // ── Offers ───────────────────────────────────────────────────────────────
+    // Only the seller can accept/reject a pending offer; only the buyer can
+    // withdraw. amount, listingId, buyerId and sellerId never change.
     match /offers/{offerId} {
-      allow read:   if isSignedIn()
+      allow read:   if isVerifiedUser()
                     && (resource.data.buyerId == request.auth.uid
                         || resource.data.sellerId == request.auth.uid);
-      allow create: if isSignedIn() && isEmailVerified()
-                    && request.resource.data.buyerId == request.auth.uid;
-      allow update: if isSignedIn()
+      allow create: if isVerifiedUser()
+                    && request.resource.data.keys().hasOnly(
+                         ['listingId', 'buyerId', 'buyerName', 'sellerId', 'amount', 'status', 'createdAt'])
+                    && request.resource.data.buyerId == request.auth.uid
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.amount is number
+                    && listingData(request.resource.data.listingId).listingType == 'marketplace'
+                    && listingData(request.resource.data.listingId).status == 'active'
+                    && listingData(request.resource.data.listingId).sellerId == request.resource.data.sellerId
+                    && request.resource.data.sellerId != request.auth.uid
+                    && request.resource.data.amount >= listingData(request.resource.data.listingId).price * 0.6
+                    && request.resource.data.amount <= listingData(request.resource.data.listingId).price;
+      allow update: if isVerifiedUser()
+                    && changedKeys().hasOnly(['status', 'respondedAt'])
                     && (
-                      // seller accepts/rejects
-                      resource.data.sellerId == request.auth.uid
+                      // seller accepts/rejects a pending offer
+                      (resource.data.sellerId == request.auth.uid
+                       && resource.data.status == 'pending'
+                       && request.resource.data.status in ['accepted', 'rejected'])
                       ||
-                      // buyer withdraws their own offer
+                      // buyer withdraws their own open offer
                       (resource.data.buyerId == request.auth.uid
+                       && resource.data.status in ['pending', 'accepted']
                        && request.resource.data.status == 'withdrawn')
                     );
       allow delete: if false;
@@ -60,55 +191,138 @@ service cloud.firestore {
 
     // ── Transactions ─────────────────────────────────────────────────────────
     match /transactions/{txId} {
-      allow read:  if isSignedIn()
+      allow read:  if isVerifiedUser()
                    && (resource.data.buyerId == request.auth.uid
                        || resource.data.sellerId == request.auth.uid);
-      // All writes go through Cloud Functions (Admin SDK); clients cannot mutate directly
+      // All writes go through Cloud Functions (Admin SDK); clients cannot mutate directly.
+      // The pickup secret lives in transactions/{txId}/secrets/pickup, which
+      // has no rule and is therefore unreadable by every client.
       allow write: if false;
     }
 
     // ── Conversations ─────────────────────────────────────────────────────────
+    function convFields() {
+      return ['participants', 'listingId', 'listingTitle', 'listingImageURL',
+              'lastMessage', 'lastMessageAt', 'unreadCounts', 'participantNames',
+              'participantPhotos', 'activeOfferId'];
+    }
+
     match /conversations/{convId} {
-      allow read:   if isSignedIn() && isParticipant(resource);
-      allow create: if isSignedIn() && isEmailVerified()
-                    && request.auth.uid in request.resource.data.participants;
-      allow update: if isSignedIn() && isParticipant(resource);
+      allow read:   if isVerifiedUser() && request.auth.uid in resource.data.participants;
+      // The creator must be one of exactly two participants, the other one
+      // must be the listing's seller, and the creator cannot be that seller.
+      allow create: if isVerifiedUser()
+                    && request.resource.data.keys().hasOnly(convFields())
+                    && request.resource.data.participants is list
+                    && request.resource.data.participants.size() == 2
+                    && request.auth.uid in request.resource.data.participants
+                    && listingData(request.resource.data.listingId).sellerId in request.resource.data.participants
+                    && listingData(request.resource.data.listingId).sellerId != request.auth.uid;
+      // participants and listingId are immutable; only the inbox metadata changes.
+      allow update: if isVerifiedUser()
+                    && request.auth.uid in resource.data.participants
+                    && changedKeys().hasOnly(['lastMessage', 'lastMessageAt', 'unreadCounts', 'activeOfferId']);
       allow delete: if false;
 
       match /messages/{msgId} {
-        allow read:   if isSignedIn()
-                      && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
-        allow create: if isSignedIn() && isEmailVerified()
+        function conv() {
+          return get(/databases/$(database)/documents/conversations/$(convId)).data;
+        }
+        function isConvParticipant() {
+          return request.auth.uid in conv().participants;
+        }
+
+        allow read:   if isVerifiedUser() && isConvParticipant();
+        allow create: if isVerifiedUser() && isConvParticipant()
+                      && request.resource.data.keys().hasOnly(
+                           ['senderId', 'senderName', 'text', 'createdAt', 'read', 'type', 'offerAmount', 'offerStatus'])
                       && request.resource.data.senderId == request.auth.uid
-                      && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
-        allow update: if isSignedIn()
-                      && request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participants;
+                      && request.resource.data.read == false
+                      && request.resource.data.text is string
+                      && request.resource.data.text.size() <= 2000
+                      && request.resource.data.type in ['text', 'offer', 'claim']
+                      && (request.resource.data.type == 'offer'
+                          ? (request.resource.data.offerAmount is number
+                             && request.resource.data.offerAmount > 0
+                             && request.resource.data.offerStatus == 'pending')
+                          : !request.resource.data.keys().hasAny(['offerAmount', 'offerStatus']));
+        allow update: if isVerifiedUser() && isConvParticipant()
+                      && (
+                        // read receipt, set by the recipient
+                        (changedKeys().hasOnly(['read'])
+                         && resource.data.senderId != request.auth.uid
+                         && request.resource.data.read == true)
+                        ||
+                        // the recipient answers a pending offer
+                        (resource.data.type == 'offer'
+                         && changedKeys().hasOnly(['offerStatus'])
+                         && resource.data.senderId != request.auth.uid
+                         && resource.data.offerStatus == 'pending'
+                         && request.resource.data.offerStatus in ['accepted', 'declined', 'countered'])
+                        ||
+                        // an open offer is superseded when either side sends a new one
+                        (resource.data.type == 'offer'
+                         && changedKeys().hasOnly(['offerStatus'])
+                         && resource.data.offerStatus in ['pending', 'countered']
+                         && request.resource.data.offerStatus == 'expired')
+                      );
         allow delete: if false;
       }
     }
 
     // ── Reviews ──────────────────────────────────────────────────────────────
+    // A review must belong to a captured transaction the reviewer took part
+    // in, name the other party as reviewee, and use the id
+    // "{transactionId}_{reviewerId}" so each side can review a sale once.
+    function txData(txId) {
+      return get(/databases/$(database)/documents/transactions/$(txId)).data;
+    }
+
     match /reviews/{reviewId} {
-      allow read:   if isSignedIn();
-      allow create: if isSignedIn() && isEmailVerified()
-                    && request.resource.data.reviewerId == request.auth.uid;
+      allow read:   if isVerifiedUser();
+      allow create: if isVerifiedUser()
+                    && request.resource.data.keys().hasOnly(
+                         ['reviewerId', 'reviewerName', 'reviewerPhotoURL', 'revieweeId',
+                          'transactionId', 'rating', 'comment', 'createdAt'])
+                    && request.resource.data.reviewerId == request.auth.uid
+                    && request.resource.data.revieweeId != request.auth.uid
+                    && request.resource.data.rating is int
+                    && request.resource.data.rating >= 1
+                    && request.resource.data.rating <= 5
+                    && request.resource.data.comment is string
+                    && request.resource.data.comment.size() <= 1000
+                    && reviewId == request.resource.data.transactionId + '_' + request.auth.uid
+                    && txData(request.resource.data.transactionId).status == 'captured'
+                    && (
+                      (txData(request.resource.data.transactionId).buyerId == request.auth.uid
+                       && txData(request.resource.data.transactionId).sellerId == request.resource.data.revieweeId)
+                      ||
+                      (txData(request.resource.data.transactionId).sellerId == request.auth.uid
+                       && txData(request.resource.data.transactionId).buyerId == request.resource.data.revieweeId)
+                    );
       allow update: if false;
       allow delete: if false;
     }
 
     // ── Notifications log ─────────────────────────────────────────────────────
     match /notifications_log/{notifId} {
-      allow read:   if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid
-                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow read:   if isVerifiedUser() && resource.data.userId == request.auth.uid;
+      allow update: if isVerifiedUser() && resource.data.userId == request.auth.uid
+                    && changedKeys().hasOnly(['read']);
       allow create: if false; // created by Cloud Functions
       allow delete: if false;
     }
 
     // ── Happenings notify ─────────────────────────────────────────────────────
     match /happenings_notify/{listingId}/subscribers/{userId} {
-      allow read:   if isSignedIn() && isOwner(userId);
-      allow write:  if isSignedIn() && isEmailVerified() && isOwner(userId);
+      allow read:   if isVerifiedUser() && isOwner(userId);
+      allow create, update: if isVerifiedUser() && isOwner(userId)
+                    && request.resource.data.keys().hasOnly(['userId', 'fcmToken', 'subscribedAt'])
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.fcmToken is string
+                    && request.resource.data.fcmToken.size() <= 4096
+                    && listingData(listingId).listingType == 'experience';
+      allow delete: if isVerifiedUser() && isOwner(userId);
     }
   }
 }

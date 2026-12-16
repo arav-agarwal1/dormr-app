@@ -14,9 +14,10 @@ import Foundation
 /// - `dorms` / `buildings`: options offered in the pickup-location pickers
 ///   during onboarding and in Edit Profile.
 ///
-/// Note: the email-domain check is enforced client-side. If you need it to be
-/// tamper-proof, also enforce it server-side (e.g. a Firebase Auth blocking
-/// function or a check on `request.auth.token.email` in `firestore.rules`).
+/// The email-domain check here only gives early feedback. It is enforced on
+/// the server by the `enforceCampusEmail` Auth blocking function (functions
+/// parameter `ALLOWED_EMAIL_DOMAINS`) and by `isCampusEmail()` in
+/// `firestore.rules` / `storage.rules`. Keep all of them in sync.
 enum CampusConfig {
     static let schoolName = "Example University"
 
