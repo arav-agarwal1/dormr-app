@@ -1,0 +1,47 @@
+# ---- macOS ----
+.DS_Store
+
+# ---- Xcode ----
+build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+xcuserdata/
+.swiftpm/
+.build/
+
+# ---- Firebase config & secrets (bring your own) ----
+GoogleService-Info.plist
+.firebaserc
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+database-debug.log
+pubsub-debug.log
+*-service-account*.json
+serviceAccountKey*.json
+functions/.env
+functions/.env.*
+functions/.secret.local
+functions/.runtimeconfig.json
+*.local
+
+# ---- Node / Cloud Functions ----
+node_modules/
+functions/lib/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tsbuildinfo
+.env
