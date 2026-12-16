@@ -259,6 +259,16 @@ None of these are in the repo. Each one is supplied at setup time:
 | Stripe secret key | `firebase functions:secrets:set STRIPE_SECRET_KEY` |
 | Apple team / signing | Xcode → Signing & Capabilities |
 
+## Security status
+
+Dormr is a student project and a reference implementation, not a production-hardened app. Before deploying it for real users, tighten these known gaps:
+
+- **Firestore rules** allow broader updates than the app needs (listings, offers, conversations and messages should restrict changed fields with `affectedKeys().hasOnly([...])`), and every signed-in user can read every profile, including private fields.
+- **Storage rules** do not check that the uploader owns the listing whose images they change or delete.
+- **Payments:** `markPaymentEscrowed` and `createPaymentIntent` should verify the caller is the buyer, that the offer belongs to that listing and buyer, and the PaymentIntent status with Stripe. The pickup QR token should be generated with `crypto.randomBytes` and shown only to the seller.
+- **Reviews** are not tied to a completed transaction.
+- **The university email domain** is only enforced in the app; enforce it in rules or a `beforeUserCreated` blocking function too.
+
 ## License
 
 [MIT](LICENSE)
